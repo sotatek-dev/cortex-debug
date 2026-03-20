@@ -1,10 +1,13 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
+import * as net from 'net';
 import { RTTConsoleDecoderOpts, TerminalInputMode, TextEncoding, BinaryEncoding, HrTimer } from '../common';
 import { IPtyTerminalOptions, magentaWrite, PtyTerminal } from './pty';
 import { decoders as DECODER_MAP } from './swo/decoders/utils';
 import { SocketRTTSource } from './swo/sources/socket';
 import { RESET } from './ansi-helpers';
+
+const RTT_INJECT_PORT = 19024;  // AI connects here to inject RTT commands
 
 export class RTTTerminal {
     protected ptyTerm: PtyTerminal;
@@ -15,6 +18,7 @@ export class RTTTerminal {
     protected logFd: number = -1;
     private startOfNewLine = true;
     protected hrTimer: HrTimer = new HrTimer();
+    private injectServer: net.Server | null = null;
     public get terminal(): vscode.Terminal {
         return this.ptyTerm ? this.ptyTerm.terminal : null;
     }
@@ -27,6 +31,30 @@ export class RTTTerminal {
         this.createTerminal();
         this.sanitizeEncodings(this.options);
         this.connectToSource(src);
+        this.startInjectServer();
+    }
+
+    private startInjectServer() {
+        if (this.injectServer) { return; }
+        this.injectServer = net.createServer((client) => {
+            console.log('[RTT Inject] AI client connected');
+            client.on('data', (data) => {
+                const cmd = data.toString();
+                console.log(`[RTT Inject] Received: ${cmd.trim()}`);
+                this.sendData(cmd);
+            });
+            client.on('error', () => { /* ignore */ });
+        });
+        this.injectServer.on('error', (e: any) => {
+            if (e.code === 'EADDRINUSE') {
+                console.log(`[RTT Inject] Port ${RTT_INJECT_PORT} busy, skipping`);
+            } else {
+                console.error(`[RTT Inject] Server error: ${e}`);
+            }
+        });
+        this.injectServer.listen(RTT_INJECT_PORT, 'localhost', () => {
+            console.log(`[RTT Inject] Listening on port ${RTT_INJECT_PORT}`);
+        });
     }
 
     private connectToSource(src: SocketRTTSource) {
@@ -266,6 +294,10 @@ export class RTTTerminal {
     }
 
     public dispose() {
+        if (this.injectServer) {
+            this.injectServer.close();
+            this.injectServer = null;
+        }
         this.ptyTerm.dispose();
         this.closeLogFd(false);
     }
